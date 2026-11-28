@@ -263,6 +263,127 @@ def test_fit_resume_mismatched_source_layers(tmp_path):
         )
 
 
+def test_fit_resume_different_prompts_rejected(tmp_path):
+    """Resume with a different prompt list must fail, not silently reuse it.
+
+    Regression test: the checkpoint's next_idx used to skip the new list's
+    first prompts and return the old list's lens as if it had been fitted
+    on the new prompts.
+    """
+    model = TinyDecoder(n_layers=4, d_model=8)
+    prompts_a = ["abcdefghij " * 5, "klmnopqrst " * 5, "uvwxyzabcd " * 5]
+    prompts_b = ["0123456789 " * 5, "ABCDEFGHIJ " * 5]
+    checkpoint = str(tmp_path / "ckpt.pt")
+    fit(
+        model,
+        prompts_a,
+        source_layers=[0, 2],
+        dim_batch=4,
+        max_seq_len=64,
+        checkpoint_path=checkpoint,
+    )
+    with pytest.raises(ValueError, match="different prompt list"):
+        fit(
+            model,
+            prompts_b,
+            source_layers=[0, 2],
+            dim_batch=4,
+            max_seq_len=64,
+            checkpoint_path=checkpoint,
+        )
+    # The same prompts in a different order are a different list too.
+    with pytest.raises(ValueError, match="different prompt list"):
+        fit(
+            model,
+            list(reversed(prompts_a)),
+            source_layers=[0, 2],
+            dim_batch=4,
+            max_seq_len=64,
+            checkpoint_path=checkpoint,
+        )
+
+
+def test_fit_resume_different_d_model_rejected(tmp_path):
+    """Resume with a different model width must fail with a clear error,
+    not a shape-mismatch RuntimeError halfway through the fit."""
+    model = TinyDecoder(n_layers=4, d_model=8)
+    prompts = ["abcdefghij " * 5]
+    checkpoint = str(tmp_path / "ckpt.pt")
+    fit(
+        model,
+        prompts,
+        source_layers=[0, 2],
+        dim_batch=4,
+        max_seq_len=64,
+        checkpoint_path=checkpoint,
+    )
+    wide = TinyDecoder(n_layers=4, d_model=16)
+    with pytest.raises(ValueError, match="d_model"):
+        fit(
+            wide,
+            prompts,
+            source_layers=[0, 2],
+            dim_batch=4,
+            max_seq_len=64,
+            checkpoint_path=checkpoint,
+        )
+
+
+def test_fit_resume_different_max_seq_len_rejected(tmp_path):
+    """Resume with a different truncation changes every per-prompt Jacobian,
+    so it must fail instead of mixing truncations into one mean."""
+    model = TinyDecoder(n_layers=4, d_model=8)
+    prompts = ["abcdefghij " * 5]
+    checkpoint = str(tmp_path / "ckpt.pt")
+    fit(
+        model,
+        prompts,
+        source_layers=[0, 2],
+        dim_batch=4,
+        max_seq_len=64,
+        checkpoint_path=checkpoint,
+    )
+    with pytest.raises(ValueError, match="max_seq_len"):
+        fit(
+            model,
+            prompts,
+            source_layers=[0, 2],
+            dim_batch=4,
+            max_seq_len=32,
+            checkpoint_path=checkpoint,
+        )
+
+
+def test_fit_resume_legacy_checkpoint_without_fingerprint(tmp_path):
+    """Checkpoints written before the fingerprint existed still resume."""
+    model = TinyDecoder(n_layers=4, d_model=8)
+    prompts = ["abcdefghij " * 5, "klmnopqrst " * 5]
+    checkpoint = str(tmp_path / "ckpt.pt")
+    reference = fit(
+        model,
+        prompts,
+        source_layers=[0, 2],
+        dim_batch=4,
+        max_seq_len=64,
+        checkpoint_path=checkpoint,
+    )
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    for key in ("prompts_fingerprint", "d_model", "max_seq_len"):
+        state.pop(key, None)
+    torch.save(state, checkpoint)
+    resumed = fit(
+        model,
+        prompts,
+        source_layers=[0, 2],
+        dim_batch=4,
+        max_seq_len=64,
+        checkpoint_path=checkpoint,
+    )
+    assert resumed.n_prompts == reference.n_prompts == 2
+    for layer in [0, 2]:
+        torch.testing.assert_close(resumed.jacobians[layer], reference.jacobians[layer])
+
+
 def test_negative_layer_indices_normalized():
     model = TinyDecoder(n_layers=4, d_model=8)
     prompt = "the quick brown fox " * 4

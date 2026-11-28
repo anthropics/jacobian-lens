@@ -23,6 +23,7 @@ slices and merging with :meth:`jlens.lens.JacobianLens.merge`.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -213,6 +214,20 @@ def jacobian_for_prompt(
     return jacobians, seq_len, n_valid_positions
 
 
+def _prompts_fingerprint(prompts: Sequence[str]) -> str:
+    """Content hash of the prompt list, for checkpoint-resume validation.
+
+    Length-prefixed per prompt so no two distinct prompt lists can collide
+    on a separator.
+    """
+    digest = hashlib.sha256()
+    for prompt in prompts:
+        encoded = prompt.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "little"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
 def _atomic_save(obj: object, path: str) -> None:
     """``torch.save`` to a temp file then ``os.replace`` so a crash never
     leaves a half-written checkpoint."""
@@ -265,6 +280,7 @@ def fit(
     source_layers, target_layer = _check_layer_indices(
         source_layers, target_layer, n_layers
     )
+    prompts_fingerprint = _prompts_fingerprint(prompts)
 
     logger.info(
         "fit: n_layers=%d d_model=%d, fitting %d source layers "
@@ -288,12 +304,22 @@ def fit(
             ("source_layers", source_layers),
             ("target_layer", target_layer),
             ("skip_first", skip_first),
+            ("d_model", d_model),
+            ("max_seq_len", max_seq_len),
         ):
             if key in state and state[key] != expected:
                 raise ValueError(
                     f"checkpoint at {checkpoint_path} was fitted with {key}="
                     f"{state[key]!r}, not {expected!r}; pass resume=False to discard it"
                 )
+        if (
+            "prompts_fingerprint" in state
+            and state["prompts_fingerprint"] != prompts_fingerprint
+        ):
+            raise ValueError(
+                f"checkpoint at {checkpoint_path} was fitted on a different "
+                "prompt list; pass resume=False to discard it"
+            )
         jacobian_sum, n_done, next_idx = (
             state["jacobian_sum"],
             state["n_done"],
@@ -322,6 +348,9 @@ def fit(
                     "source_layers": source_layers,
                     "target_layer": target_layer,
                     "skip_first": skip_first,
+                    "d_model": d_model,
+                    "max_seq_len": max_seq_len,
+                    "prompts_fingerprint": prompts_fingerprint,
                 },
                 checkpoint_path,
             )
